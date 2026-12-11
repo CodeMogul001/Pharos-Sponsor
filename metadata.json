@@ -1,0 +1,6 @@
+{
+  "name": "Pharos Sponsor Policy Console",
+  "description": "Reusable type-0x53 gas sponsorship policy smart contract and operator console for Pharos Atlantic Testnet (Chain ID 688689).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

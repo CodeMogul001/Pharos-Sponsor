@@ -1,0 +1,127 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-pharos-laser: #416EFC;
+  --color-pharos-lady: #7B5EFC;
+  --color-pharos-electro: #6EE2FE;
+  --color-pharos-midnight: #030819;
+  --color-pharos-alpine: #EAF1FA;
+  --color-pharos-sky: #0097FF;
+}
+
+@layer base {
+  :root,
+  [data-surface="dark"] {
+    --ui-bg: #030819;
+    --ui-surface: rgba(9, 18, 44, 0.88);
+    --ui-surface-solid: #09122C;
+    --ui-surface-muted: rgba(15, 29, 66, 0.72);
+    --ui-input-bg: rgba(5, 11, 28, 0.86);
+    --ui-border: rgba(110, 226, 254, 0.18);
+    --ui-border-subtle: rgba(65, 110, 252, 0.22);
+    --ui-text: #F4F8FF;
+    --ui-text-secondary: #C5D4EC;
+    --ui-text-muted: #8FA7CC;
+    --ui-accent-text: #6EE2FE;
+    --ui-panel-shadow:
+      inset 0 1px 0 rgba(110, 226, 254, 0.22),
+      inset 0 -1px 0 rgba(3, 8, 25, 0.6),
+      0 20px 44px -18px rgba(1, 4, 16, 0.9),
+      0 6px 16px -6px rgba(65, 110, 252, 0.18);
+    --ui-btn-3d-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.28),
+      0 4px 0 #2345B8,
+      0 10px 20px -6px rgba(65, 110, 252, 0.55);
+  }
+
+  [data-surface="light"] {
+    --ui-bg: #DCE7F6;
+    --ui-surface: rgba(255, 255, 255, 0.94);
+    --ui-surface-solid: #FFFFFF;
+    --ui-surface-muted: rgba(234, 241, 250, 0.92);
+    --ui-input-bg: #FFFFFF;
+    --ui-border: #C5D4EA;
+    --ui-border-subtle: #DCE6F5;
+    --ui-text: #030819;
+    --ui-text-secondary: #26344D;
+    --ui-text-muted: #52637D;
+    --ui-accent-text: #416EFC;
+    --ui-panel-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.95),
+      inset 0 -1px 0 rgba(164, 184, 214, 0.35),
+      0 18px 36px -18px rgba(3, 8, 25, 0.22),
+      0 4px 12px -4px rgba(65, 110, 252, 0.12);
+    --ui-btn-3d-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.32),
+      0 4px 0 #2345B8,
+      0 10px 18px -6px rgba(65, 110, 252, 0.42);
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: #030819;
+    color: #F4F8FF;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: #030819;
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.panel-3d {
+  background-color: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+  box-shadow: var(--ui-panel-shadow);
+  color: var(--ui-text);
+}
+
+.card-3d-lift {
+  background-color: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+  box-shadow: var(--ui-panel-shadow);
+  color: var(--ui-text);
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.card-3d-lift:hover {
+  transform: translateY(-3px);
+}
+
+.btn-3d-primary {
+  background: linear-gradient(180deg, #527DFF 0%, #416EFC 100%);
+  color: #FFFFFF;
+  box-shadow: var(--ui-btn-3d-shadow);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), opacity 120ms ease;
+}
+
+.btn-3d-primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.btn-3d-primary:active:not(:disabled) {
+  transform: translateY(2px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card-3d-lift,
+  .btn-3d-primary {
+    transition: none;
+  }
+  .card-3d-lift:hover,
+  .btn-3d-primary:hover:not(:disabled) {
+    transform: none;
+  }
+}
