@@ -1,13 +1,9 @@
-import {defineChain, parseAbi} from 'viem';
+import {defineChain, parseAbi, type Address, type Hex} from 'viem';
 
 export const pharosAtlanticTestnet = defineChain({
   id: 688689,
   name: 'Pharos Atlantic Testnet',
-  nativeCurrency: {
-    name: 'Pharos',
-    symbol: 'PHRS',
-    decimals: 18,
-  },
+  nativeCurrency: {name: 'Pharos', symbol: 'PHRS', decimals: 18},
   rpcUrls: {
     default: {
       http: ['https://atlantic.dplabs-internal.com'],
@@ -15,90 +11,102 @@ export const pharosAtlanticTestnet = defineChain({
     },
   },
   blockExplorers: {
-    default: {
-      name: 'Pharos Atlantic Scan',
-      url: 'https://atlantic.pharosscan.xyz',
-    },
+    default: {name: 'Pharos Atlantic Scan', url: 'https://atlantic.pharosscan.xyz'},
   },
   testnet: true,
 });
 
+/** What the console form collects. `toPaymentContext` turns it into the on-chain struct. */
 export interface PaymentContextInput {
-  sender: `0x${string}`;
-  target: `0x${string}`;
-  selector: `0x${string}`;
+  sender: Address;
+  target: Address;
+  selector: Hex;
   gasLimit: bigint;
   maxFeePerGas: bigint;
   value: bigint;
   nonce: bigint;
-  payerData: `0x${string}`;
+  payerData: Hex;
+}
+
+/** The single-call form of Pharos's 8-field PaymentContext. The selector is the calldata. */
+export function toPaymentContext(ctx: PaymentContextInput) {
+  return {
+    chainId: BigInt(pharosAtlanticTestnet.id),
+    sender: ctx.sender,
+    nonce: ctx.nonce,
+    gasLimit: ctx.gasLimit,
+    maxFeePerGas: ctx.maxFeePerGas,
+    effectivePriorityFeePerGas: 0n,
+    calls: [{to: ctx.target, value: ctx.value, data: ctx.selector}],
+    payerData: ctx.payerData,
+  };
 }
 
 export interface TargetAllowlistEntry {
-  target: `0x${string}`;
+  target: Address;
   allowed: boolean;
-  selectors: `0x${string}`[];
+  selectors: Hex[];
 }
 
 export interface PolicyEventRecord {
   id: string;
   type: 'approved' | 'rejected';
-  sender: `0x${string}`;
-  target: `0x${string}`;
-  selector: `0x${string}`;
+  sender: Address;
+  target: Address;
+  selector: Hex;
   gasLimit: string;
   detail: string;
   reasonCode?: number;
-  windowCount?: number;
   timestamp: number;
-  txHash?: `0x${string}`;
+  txHash?: Hex;
   source: 'on-chain' | 'simulator';
 }
 
 export const REASON_CODE_LABELS: Record<number, string> = {
   0: 'Approved',
-  1: 'Policy Paused',
-  2: 'Target Not Allowlisted',
-  3: 'Selector Not Allowlisted',
-  4: 'Gas Limit Exceeded',
-  5: 'Rate Limit Exceeded',
-  6: 'Malformed Voucher',
-  7: 'Voucher Expired',
-  8: 'Invalid Voucher Signer',
-  9: 'Voucher Already Redeemed',
-  10: 'Unauthorized Executor',
+  1: 'Policy paused',
+  2: 'Target not allowlisted',
+  3: 'Selector not allowlisted',
+  4: 'Gas limit over cap',
+  5: 'Call quota used up',
+  6: 'Malformed voucher',
+  7: 'Voucher expired',
+  8: 'Wrong voucher signer',
+  9: 'Voucher already used',
+  10: 'Caller is not the sender',
+  11: 'Wrong chain',
+  12: 'Not exactly one call',
+  13: 'Nonzero value',
+  14: 'Max fee over cap',
+  15: 'Budget used up',
 };
 
 export const PHAROS_SPONSOR_POLICY_ABI = parseAbi([
-  'struct PaymentContext { address sender; address target; bytes4 selector; uint256 gasLimit; uint256 maxFeePerGas; uint256 value; uint256 nonce; bytes payerData; }',
+  'struct Call { address to; uint256 value; bytes data; }',
+  'struct PaymentContext { uint256 chainId; address sender; uint64 nonce; uint64 gasLimit; uint256 maxFeePerGas; uint256 effectivePriorityFeePerGas; Call[] calls; bytes payerData; }',
   'struct TargetAllowlistEntry { address target; bool allowed; bytes4[] selectors; }',
   'function owner() view returns (address)',
   'function paused() view returns (bool)',
-  'function sponsorExecutor() view returns (address)',
-  'function maxGasLimit() view returns (uint256)',
-  'function rateLimitMaxCalls() view returns (uint256)',
-  'function rateLimitWindowSeconds() view returns (uint256)',
+  'function maxGasLimit() view returns (uint64)',
+  'function maxFeePerGasCap() view returns (uint128)',
+  'function maxCallsPerPeriod() view returns (uint64)',
+  'function defaultBudgetWei() view returns (uint128)',
+  'function currentPeriod() view returns (uint64)',
   'function voucherRequired() view returns (bool)',
   'function voucherSigner() view returns (address)',
-  'function allowedTargets(address target) view returns (bool)',
-  'function allowedSelectors(address target, bytes4 selector) view returns (bool)',
   'function getAllowlist() view returns (TargetAllowlistEntry[] entries)',
-  'function getSenderQuota(address sender) view returns (uint256 usedInWindow, uint256 remainingInWindow, uint256 windowResetAt)',
-  'function voucherDigest(address sender, address target, bytes4 selector, uint256 gasLimit, uint256 nonce, uint256 validUntil) view returns (bytes32)',
-  'function previewWillPay(PaymentContext ctx) view returns (bool approved, uint8 reasonCode, string reason)',
+  'function getSenderQuota(address sender) view returns (uint256 callsUsed, uint256 spentWei, uint256 remainingWei)',
+  'function voucherDigest(PaymentContext ctx, uint64 validThroughPeriod) view returns (bytes32)',
+  'function previewWillPay(PaymentContext ctx) view returns (bool approved, uint8 reasonCode)',
   'function willPay(PaymentContext ctx) returns (bool)',
   'function setAllowedTarget(address target, bool allowed)',
   'function setAllowedSelector(address target, bytes4 selector, bool allowed)',
   'function allowTargetWithSelectors(address target, bytes4[] selectors)',
-  'function setMaxGasLimit(uint256 newMaxGasLimit)',
-  'function setRateLimit(uint256 maxCalls, uint256 windowSeconds)',
+  'function setLimits(uint64 gasCap, uint128 feeCap, uint64 callsPerPeriod, uint128 budgetWei)',
+  'function setBudget(address account, uint128 amountWei)',
+  'function newPeriod()',
   'function setVoucherConfig(bool required, address signer)',
-  'function setPaused(bool _paused)',
-  'event SponsorshipApproved(address indexed sender, address indexed target, bytes4 indexed selector, uint256 gasLimit, uint256 windowCount)',
-  'event SponsorshipRejected(address indexed sender, address indexed target, bytes4 indexed selector, uint256 gasLimit, uint8 reasonCode, string reason)',
-  'event TargetAllowlistUpdated(address indexed target, bool allowed)',
-  'event SelectorAllowlistUpdated(address indexed target, bytes4 indexed selector, bool allowed)',
-  'event GasCapUpdated(uint256 previousMaxGasLimit, uint256 newMaxGasLimit)',
-  'event RateLimitUpdated(uint256 maxCalls, uint256 windowSeconds)',
-  'event VoucherConfigUpdated(bool required, address indexed signer)',
+  'function setPaused(bool paused_)',
+  'event SponsorshipApproved(address indexed sender, address indexed target, bytes4 indexed selector, uint256 gasLimit, uint256 reservedWei, uint256 remainingWei)',
+  'event SponsorshipRejected(address indexed sender, address indexed target, bytes4 indexed selector, uint256 gasLimit, uint8 reasonCode)',
 ]);

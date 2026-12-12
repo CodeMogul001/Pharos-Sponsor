@@ -15,9 +15,7 @@ interface TransactionSimulatorProps {
   lastResult: SimulationResult | null;
   onDryRun: (ctx: PaymentContextInput) => Promise<void>;
   onSubmitWillPay: (ctx: PaymentContextInput) => Promise<void>;
-  onGenerateVoucher: (
-    ctx: Pick<PaymentContextInput, 'sender' | 'target' | 'selector' | 'gasLimit' | 'nonce'>
-  ) => Promise<Hex>;
+  onGenerateVoucher: (ctx: PaymentContextInput) => Promise<Hex>;
 }
 
 export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
@@ -116,13 +114,7 @@ export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
     const ctx = buildContext();
     if (!ctx) return;
     try {
-      const encoded = await onGenerateVoucher({
-        sender: ctx.sender,
-        target: ctx.target,
-        selector: ctx.selector,
-        gasLimit: ctx.gasLimit,
-        nonce: ctx.nonce,
-      });
+      const encoded = await onGenerateVoucher(ctx);
       setPayerData(encoded);
     } catch (err: unknown) {
       setValidationError(err instanceof Error ? err.message : 'Failed to sign voucher.');
@@ -156,9 +148,9 @@ export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
             Type-0x53 Sponsored Transaction Simulator
           </h2>
           <p className="mt-0.5 text-xs text-[var(--ui-text-muted)]">
-            Construct an 8-field <span className="font-mono">PaymentContext</span> and run{' '}
+            Describe a single-call transaction and run{' '}
             <span className="font-mono">previewWillPay</span> or submit{' '}
-            <span className="font-mono">willPay(ctx)</span>.
+            <span className="font-mono">willPay(ctx)</span>. Chain ID and priority fee are filled in.
           </p>
         </div>
 
@@ -196,13 +188,13 @@ export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12">
-        {/* Left: 8-field PaymentContext Form */}
+        {/* Left: transaction form */}
         <div className="p-6 lg:col-span-7 lg:border-r lg:border-[var(--ui-border-subtle)]">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="sm:col-span-2">
               <div className="flex items-center justify-between mb-1">
                 <label className="text-xs font-medium text-[var(--ui-text-secondary)]">
-                  1. sender (address)
+                  sender
                 </label>
                 {connectedWallet && (
                   <button
@@ -224,7 +216,7 @@ export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-[var(--ui-text-secondary)] mb-1">
-                2. target (address)
+                calls[0].to
               </label>
               <input
                 type="text"
@@ -236,7 +228,7 @@ export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-[var(--ui-text-secondary)] mb-1">
-                3. selector (bytes4)
+                calls[0].data (4-byte selector)
               </label>
               <input
                 type="text"
@@ -248,7 +240,7 @@ export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-[var(--ui-text-secondary)] mb-1">
-                4. gasLimit (uint256)
+                gasLimit
               </label>
               <input
                 type="text"
@@ -260,7 +252,7 @@ export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-[var(--ui-text-secondary)] mb-1">
-                5. maxFeePerGas (wei)
+                maxFeePerGas (wei)
               </label>
               <input
                 type="text"
@@ -272,7 +264,7 @@ export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-[var(--ui-text-secondary)] mb-1">
-                6. value (wei)
+                calls[0].value (wei)
               </label>
               <input
                 type="text"
@@ -284,7 +276,7 @@ export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-[var(--ui-text-secondary)] mb-1">
-                7. nonce (uint256)
+                nonce
               </label>
               <input
                 type="text"
@@ -297,7 +289,7 @@ export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
             <div className="sm:col-span-2">
               <div className="flex items-center justify-between mb-1">
                 <label className="text-xs font-medium text-[var(--ui-text-secondary)]">
-                  8. payerData (bytes · optional ECDSA voucher)
+                  payerData (voucher, when required)
                 </label>
                 <div className="flex items-center gap-3">
                   <button
@@ -372,13 +364,13 @@ export const TransactionSimulator: React.FC<TransactionSimulatorProps> = ({
                   policyContract:
                     mode === 'onchain' ? policyAddress : SANDBOX_POLICY_ADDRESS,
                   paymentContext: {
+                    chainId: '688689',
                     sender,
-                    target,
-                    selector,
+                    nonce,
                     gasLimit,
                     maxFeePerGas,
-                    value: valueWei,
-                    nonce,
+                    effectivePriorityFeePerGas: '0',
+                    calls: [{to: target, value: valueWei, data: selector}],
                     payerData,
                   },
                 },

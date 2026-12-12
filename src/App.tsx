@@ -1,5 +1,6 @@
 import {useCallback, useEffect, useState} from 'react';
 import {
+  formatEther,
   isAddress,
   type Address,
   type Hex,
@@ -10,6 +11,7 @@ import {
   PHAROS_SPONSOR_POLICY_ABI,
   REASON_CODE_LABELS,
   pharosAtlanticTestnet,
+  toPaymentContext,
   type PaymentContextInput,
   type PolicyEventRecord,
   type TargetAllowlistEntry,
@@ -26,7 +28,6 @@ import {
 } from './lib/sandboxPolicy';
 import {
   connectWithProvider,
-  formatDuration,
   formatGas,
   publicClient,
   shortAddr,
@@ -37,7 +38,7 @@ import {
 } from './lib/wallet';
 import {TopBar, type ActiveTab} from './components/TopBar';
 import {AllowlistPanel} from './components/AllowlistPanel';
-import {LimitsPanel} from './components/LimitsPanel';
+import {LimitsPanel, type PolicyLimits} from './components/LimitsPanel';
 import {EventsLedger} from './components/EventsLedger';
 import {TransactionSimulator} from './components/TransactionSimulator';
 import {ContractSourcePanel} from './components/ContractSourcePanel';
@@ -48,8 +49,10 @@ interface OnChainPolicyState {
   owner: Address;
   paused: boolean;
   maxGasLimit: bigint;
-  rateLimitMaxCalls: number;
-  rateLimitWindowSeconds: number;
+  maxFeePerGasCap: bigint;
+  maxCallsPerPeriod: number;
+  defaultBudgetWei: bigint;
+  currentPeriod: bigint;
   voucherRequired: boolean;
   voucherSigner: Address;
   allowlist: TargetAllowlistEntry[];
@@ -209,8 +212,10 @@ export default function App() {
         owner,
         paused,
         maxGasLimit,
-        rateLimitMaxCalls,
-        rateLimitWindowSeconds,
+        maxFeePerGasCap,
+        maxCallsPerPeriod,
+        defaultBudgetWei,
+        currentPeriod,
         voucherRequired,
         voucherSigner,
         allowlistRaw,
@@ -234,12 +239,22 @@ export default function App() {
         publicClient.readContract({
           address,
           abi: PHAROS_SPONSOR_POLICY_ABI,
-          functionName: 'rateLimitMaxCalls',
+          functionName: 'maxFeePerGasCap',
         }),
         publicClient.readContract({
           address,
           abi: PHAROS_SPONSOR_POLICY_ABI,
-          functionName: 'rateLimitWindowSeconds',
+          functionName: 'maxCallsPerPeriod',
+        }),
+        publicClient.readContract({
+          address,
+          abi: PHAROS_SPONSOR_POLICY_ABI,
+          functionName: 'defaultBudgetWei',
+        }),
+        publicClient.readContract({
+          address,
+          abi: PHAROS_SPONSOR_POLICY_ABI,
+          functionName: 'currentPeriod',
         }),
         publicClient.readContract({
           address,
@@ -285,8 +300,7 @@ export default function App() {
           target: (log.args.target ?? '0x0000000000000000000000000000000000000000') as Address,
           selector: (log.args.selector ?? '0x00000000') as Hex,
           gasLimit: (log.args.gasLimit ?? 0n).toString(),
-          windowCount: Number(log.args.windowCount ?? 0n),
-          detail: `Approved · Window count ${String(log.args.windowCount ?? 0)}`,
+          detail: `Approved · reserved ${formatEther(log.args.reservedWei ?? 0n)} PHRS`,
           timestamp: Math.floor(Date.now() / 1000),
           txHash: log.transactionHash,
           source: 'on-chain' as const,
@@ -299,7 +313,7 @@ export default function App() {
           selector: (log.args.selector ?? '0x00000000') as Hex,
           gasLimit: (log.args.gasLimit ?? 0n).toString(),
           reasonCode: Number(log.args.reasonCode ?? 0),
-          detail: `Code ${String(log.args.reasonCode ?? 0)} · ${log.args.reason ?? 'Rejected'}`,
+          detail: `Code ${String(log.args.reasonCode ?? 0)} · ${REASON_CODE_LABELS[Number(log.args.reasonCode ?? 0)] ?? 'Rejected'}`,
           timestamp: Math.floor(Date.now() / 1000),
           txHash: log.transactionHash,
           source: 'on-chain' as const,
@@ -317,8 +331,10 @@ export default function App() {
         owner,
         paused,
         maxGasLimit,
-        rateLimitMaxCalls: Number(rateLimitMaxCalls),
-        rateLimitWindowSeconds: Number(rateLimitWindowSeconds),
+        maxFeePerGasCap,
+        maxCallsPerPeriod: Number(maxCallsPerPeriod),
+        defaultBudgetWei,
+        currentPeriod,
         voucherRequired,
         voucherSigner,
         allowlist,
@@ -385,8 +401,10 @@ export default function App() {
           owner: onChainState.owner,
           paused: onChainState.paused,
           maxGasLimit: onChainState.maxGasLimit,
-          rateLimitMaxCalls: onChainState.rateLimitMaxCalls,
-          rateLimitWindowSeconds: onChainState.rateLimitWindowSeconds,
+          maxFeePerGasCap: onChainState.maxFeePerGasCap,
+          maxCallsPerPeriod: onChainState.maxCallsPerPeriod,
+          defaultBudgetWei: onChainState.defaultBudgetWei,
+          currentPeriod: onChainState.currentPeriod,
           voucherRequired: onChainState.voucherRequired,
           voucherSigner: onChainState.voucherSigner,
           allowlist: onChainState.allowlist,
@@ -397,8 +415,10 @@ export default function App() {
           owner: sandbox.owner,
           paused: sandbox.paused,
           maxGasLimit: sandbox.maxGasLimit,
-          rateLimitMaxCalls: sandbox.rateLimitMaxCalls,
-          rateLimitWindowSeconds: sandbox.rateLimitWindowSeconds,
+          maxFeePerGasCap: sandbox.maxFeePerGasCap,
+          maxCallsPerPeriod: sandbox.maxCallsPerPeriod,
+          defaultBudgetWei: sandbox.defaultBudgetWei,
+          currentPeriod: sandbox.currentPeriod,
           voucherRequired: sandbox.voucherRequired,
           voucherSigner: sandbox.voucherSigner,
           allowlist: sandbox.allowlist,
@@ -598,7 +618,13 @@ export default function App() {
     }
   };
 
-  const handleSaveGasCap = async (newCap: bigint) => {
+  // Runs one owner transaction on-chain, or the matching sandbox update.
+  const mutatePolicy = async (
+    functionName: 'setLimits' | 'setBudget' | 'newPeriod',
+    args: readonly unknown[],
+    sandboxUpdate: (prev: SandboxPolicyState) => SandboxPolicyState,
+    done: string
+  ) => {
     setBusy(true);
     setFeedback(null);
     try {
@@ -609,67 +635,48 @@ export default function App() {
           chain: pharosAtlanticTestnet,
           address: contractAddress,
           abi: PHAROS_SPONSOR_POLICY_ABI,
-          functionName: 'setMaxGasLimit',
-          args: [newCap],
-        });
+          functionName,
+          args,
+        } as Parameters<typeof client.writeContract>[0]);
         await publicClient.waitForTransactionReceipt({hash});
         await loadOnChainPolicy(contractAddress);
       } else {
-        setSandbox((prev) => ({...prev, maxGasLimit: newCap}));
-        setFeedback({
-          kind: 'info',
-          text: `Updated per-call gas limit cap to ${formatGas(newCap)} gas.`,
-        });
+        setSandbox(sandboxUpdate);
+        setFeedback({kind: 'info', text: done});
       }
     } catch (err: unknown) {
       setFeedback({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Failed to update gas cap.',
+        text: err instanceof Error ? err.message : 'Failed to update the policy.',
       });
     } finally {
       setBusy(false);
     }
   };
 
-  const handleSaveRateLimit = async (maxCalls: number, windowSeconds: number) => {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      if (mode === 'onchain') {
-        const {client, account, contractAddress} = await ensureOnChainWriter();
-        const hash = await client.writeContract({
-          account,
-          chain: pharosAtlanticTestnet,
-          address: contractAddress,
-          abi: PHAROS_SPONSOR_POLICY_ABI,
-          functionName: 'setRateLimit',
-          args: [BigInt(maxCalls), BigInt(windowSeconds)],
-        });
-        await publicClient.waitForTransactionReceipt({hash});
-        await loadOnChainPolicy(contractAddress);
-      } else {
-        setSandbox((prev) => ({
-          ...prev,
-          rateLimitMaxCalls: maxCalls,
-          rateLimitWindowSeconds: windowSeconds,
-        }));
-        setFeedback({
-          kind: 'info',
-          text:
-            maxCalls === 0
-              ? 'Rate limiting disabled.'
-              : `Updated rate limit to ${maxCalls} calls per ${formatDuration(windowSeconds)}.`,
-        });
-      }
-    } catch (err: unknown) {
-      setFeedback({
-        kind: 'error',
-        text: err instanceof Error ? err.message : 'Failed to update rate limit.',
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const handleSaveLimits = (limits: PolicyLimits) =>
+    mutatePolicy(
+      'setLimits',
+      [limits.maxGasLimit, limits.maxFeePerGasCap, BigInt(limits.maxCallsPerPeriod), limits.defaultBudgetWei],
+      (prev) => ({...prev, ...limits}),
+      'Limits updated.'
+    );
+
+  const handleSetBudget = (account: Address, amountWei: bigint) =>
+    mutatePolicy(
+      'setBudget',
+      [account, amountWei],
+      (prev) => ({...prev, budgets: {...prev.budgets, [account.toLowerCase()]: amountWei}}),
+      `Budget set for ${shortAddr(account)}.`
+    );
+
+  const handleNewPeriod = () =>
+    mutatePolicy(
+      'newPeriod',
+      [],
+      (prev) => ({...prev, currentPeriod: prev.currentPeriod + 1n, usage: {}}),
+      'New period started. Call counts and spend are reset.'
+    );
 
   const handleSaveVoucherConfig = async (required: boolean, signer: Address) => {
     setBusy(true);
@@ -742,49 +749,44 @@ export default function App() {
   };
 
   // Simulation & Execution
-  const handleGenerateVoucher = async (
-    ctx: Pick<PaymentContextInput, 'sender' | 'target' | 'selector' | 'gasLimit' | 'nonce'>
-  ): Promise<Hex> => {
-    const validUntil = BigInt(Math.floor(Date.now() / 1000) + 600);
+  const handleGenerateVoucher = async (ctx: PaymentContextInput): Promise<Hex> => {
+    const validThrough = activePolicy.currentPeriod;
     if (mode === 'onchain' && onChainState) {
       if (!walletClient || !walletAddress) {
-        throw new Error('Connect wallet to sign an on-chain voucher.');
+        throw new Error('Connect the voucher signer wallet to sign an on-chain voucher.');
       }
       const digest = await publicClient.readContract({
         address: onChainState.address,
         abi: PHAROS_SPONSOR_POLICY_ABI,
         functionName: 'voucherDigest',
-        args: [
-          ctx.sender,
-          ctx.target,
-          ctx.selector,
-          ctx.gasLimit,
-          ctx.nonce,
-          validUntil,
-        ],
+        args: [toPaymentContext(ctx), validThrough],
       });
-      const sig = await walletClient.signMessage({
-        account: walletAddress,
-        message: {raw: digest},
-      });
-      return encodePayerDataVoucher(validUntil, sig);
+      const sig = await walletClient.signMessage({account: walletAddress, message: {raw: digest}});
+      return encodePayerDataVoucher(validThrough, sig);
     }
 
-    // In Sandbox mode: sign with connected wallet if signer matches wallet, else use sandbox test signer
+    // Sandbox: use the connected wallet if it is the signer, else the public test key.
     if (
       walletClient &&
       walletAddress &&
       sandbox.voucherSigner.toLowerCase() === walletAddress.toLowerCase()
     ) {
-      const digest = computeVoucherDigest(SANDBOX_POLICY_ADDRESS, ctx, validUntil);
-      const sig = await walletClient.signMessage({
-        account: walletAddress,
-        message: {raw: digest},
-      });
-      return encodePayerDataVoucher(validUntil, sig);
+      const digest = computeVoucherDigest(SANDBOX_POLICY_ADDRESS, ctx, validThrough);
+      const sig = await walletClient.signMessage({account: walletAddress, message: {raw: digest}});
+      return encodePayerDataVoucher(validThrough, sig);
     }
 
-    return signSandboxVoucher(SANDBOX_POLICY_ADDRESS, ctx, validUntil);
+    return signSandboxVoucher(ctx, validThrough);
+  };
+
+  const previewOnChain = async (address: Address, ctx: PaymentContextInput) => {
+    const [approved, code] = await publicClient.readContract({
+      address,
+      abi: PHAROS_SPONSOR_POLICY_ABI,
+      functionName: 'previewWillPay',
+      args: [toPaymentContext(ctx)],
+    });
+    return {approved, reasonCode: Number(code), reason: REASON_CODE_LABELS[Number(code)] ?? 'Unknown'};
   };
 
   const handleDryRun = async (ctx: PaymentContextInput) => {
@@ -792,27 +794,19 @@ export default function App() {
     setFeedback(null);
     try {
       if (mode === 'onchain' && onChainState) {
-        const [approved, reasonCode, reason] = await publicClient.readContract({
-          address: onChainState.address,
-          abi: PHAROS_SPONSOR_POLICY_ABI,
-          functionName: 'previewWillPay',
-          args: [ctx],
-        });
+        const preview = await previewOnChain(onChainState.address, ctx);
         setLastSimResult({
-          approved,
-          reasonCode: Number(reasonCode),
-          reason,
+          ...preview,
           checks: [
             {
-              rule: 'On-Chain previewWillPay()',
-              passed: approved,
-              detail: `Chain returned ${approved ? 'true' : 'false'} · Code ${reasonCode} (${reason})`,
+              rule: 'On-chain previewWillPay()',
+              passed: preview.approved,
+              detail: `Code ${preview.reasonCode} (${preview.reason})`,
             },
           ],
         });
       } else {
-        const sim = await evaluateSandboxPolicy(sandbox, ctx);
-        setLastSimResult(sim);
+        setLastSimResult(await evaluateSandboxPolicy(sandbox, ctx));
       }
     } catch (err: unknown) {
       setFeedback({
@@ -830,67 +824,38 @@ export default function App() {
     try {
       if (mode === 'onchain') {
         const {client, account, contractAddress} = await ensureOnChainWriter();
-        const preview = await publicClient.readContract({
-          address: contractAddress,
-          abi: PHAROS_SPONSOR_POLICY_ABI,
-          functionName: 'previewWillPay',
-          args: [ctx],
-        });
+        if (account.toLowerCase() !== ctx.sender.toLowerCase()) {
+          throw new Error('A direct willPay() call is only accepted when sender is your connected wallet.');
+        }
+        const preview = await previewOnChain(contractAddress, ctx);
         const hash = await client.writeContract({
           account,
           chain: pharosAtlanticTestnet,
           address: contractAddress,
           abi: PHAROS_SPONSOR_POLICY_ABI,
           functionName: 'willPay',
-          args: [ctx],
+          args: [toPaymentContext(ctx)],
         });
         await publicClient.waitForTransactionReceipt({hash});
         await loadOnChainPolicy(contractAddress);
         setLastSimResult({
-          approved: preview[0],
-          reasonCode: Number(preview[1]),
-          reason: preview[2],
+          ...preview,
           checks: [
             {
-              rule: 'On-Chain willPay() Transaction',
-              passed: preview[0],
-              detail: `Confirmed in tx ${shortAddr(hash)} · ${REASON_CODE_LABELS[Number(preview[1])] ?? preview[2]}`,
+              rule: 'On-chain willPay() transaction',
+              passed: preview.approved,
+              detail: `Confirmed in tx ${shortAddr(hash)} · ${preview.reason}`,
             },
           ],
         });
       } else {
         const sim = await evaluateSandboxPolicy(sandbox, ctx);
         setLastSimResult(sim);
-        const now = Math.floor(Date.now() / 1000);
-        const senderKey = ctx.sender.toLowerCase();
+        const key = ctx.sender.toLowerCase();
+        const reserve = ctx.gasLimit * ctx.maxFeePerGas;
 
         setSandbox((prev) => {
-          let nextUsage = {...prev.senderUsage};
-          let nextWindowCount = 0;
-
-          if (sim.approved && prev.rateLimitMaxCalls > 0 && prev.rateLimitWindowSeconds > 0) {
-            const existing = prev.senderUsage[senderKey];
-            const active =
-              existing &&
-              existing.windowStart > 0 &&
-              now < existing.windowStart + prev.rateLimitWindowSeconds;
-            if (!active) {
-              nextWindowCount = 1;
-              nextUsage[senderKey] = {windowStart: now, count: 1};
-            } else {
-              nextWindowCount = existing.count + 1;
-              nextUsage[senderKey] = {
-                windowStart: existing.windowStart,
-                count: nextWindowCount,
-              };
-            }
-          }
-
-          const nextVouchers =
-            sim.approved && sim.voucherHash
-              ? {...prev.usedVouchers, [sim.voucherHash]: true}
-              : prev.usedVouchers;
-
+          const used = prev.usage[key] ?? {calls: 0, spentWei: 0n};
           const newEvent: PolicyEventRecord = {
             id: `sim-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             type: sim.approved ? 'approved' : 'rejected',
@@ -899,20 +864,21 @@ export default function App() {
             selector: ctx.selector,
             gasLimit: ctx.gasLimit.toString(),
             reasonCode: sim.reasonCode,
-            windowCount: sim.approved ? nextWindowCount : undefined,
             detail: sim.approved
-              ? prev.rateLimitMaxCalls > 0
-                ? `Approved · Window count ${nextWindowCount}/${prev.rateLimitMaxCalls}`
-                : 'Approved'
+              ? `Approved · reserved ${formatEther(reserve)} PHRS`
               : `Code ${sim.reasonCode} · ${sim.reason}`,
-            timestamp: now,
+            timestamp: Math.floor(Date.now() / 1000),
             source: 'simulator',
           };
 
           return {
             ...prev,
-            senderUsage: nextUsage,
-            usedVouchers: nextVouchers,
+            usage: sim.approved
+              ? {...prev.usage, [key]: {calls: used.calls + 1, spentWei: used.spentWei + reserve}}
+              : prev.usage,
+            usedVouchers: sim.voucherHash
+              ? {...prev.usedVouchers, [`${key}:${sim.voucherHash}`]: true}
+              : prev.usedVouchers,
             events: [newEvent, ...prev.events].slice(0, 50),
           };
         });
@@ -1150,14 +1116,14 @@ export default function App() {
                 </div>
 
                 <div className="card-3d-lift rounded-xl px-5 py-4">
-                  <p className="text-xs text-[var(--ui-text-muted)]">Sender Rate Limit</p>
+                  <p className="text-xs text-[var(--ui-text-muted)]">Sender Quota</p>
                   <p className="mt-1 font-mono text-xl font-semibold text-[var(--ui-text)] tabular-nums">
-                    {activePolicy.rateLimitMaxCalls === 0
-                      ? 'Disabled'
-                      : `${activePolicy.rateLimitMaxCalls} / ${formatDuration(activePolicy.rateLimitWindowSeconds)}`}
+                    {activePolicy.maxCallsPerPeriod === 0
+                      ? 'No call limit'
+                      : `${activePolicy.maxCallsPerPeriod} calls`}
                   </p>
                   <p className="mt-1 text-xs text-[var(--ui-text-muted)]">
-                    Fixed tumbling quota per address
+                    Plus a PHRS budget · period {activePolicy.currentPeriod.toString()}
                   </p>
                 </div>
 
@@ -1182,7 +1148,7 @@ export default function App() {
                           Configure Allowlist & Quota Caps
                         </h2>
                         <p className="mt-0.5 text-xs text-[var(--ui-text-muted)]">
-                          Manage approved target contracts, selectors, gas ceiling, and rate windows.
+                          Manage approved contracts, selectors, gas and fee caps, and sender budgets.
                         </p>
                       </div>
                       <button
@@ -1241,15 +1207,18 @@ export default function App() {
 
                   <LimitsPanel
                     maxGasLimit={activePolicy.maxGasLimit}
-                    rateLimitMaxCalls={activePolicy.rateLimitMaxCalls}
-                    rateLimitWindowSeconds={activePolicy.rateLimitWindowSeconds}
+                    maxFeePerGasCap={activePolicy.maxFeePerGasCap}
+                    maxCallsPerPeriod={activePolicy.maxCallsPerPeriod}
+                    defaultBudgetWei={activePolicy.defaultBudgetWei}
+                    currentPeriod={activePolicy.currentPeriod}
                     voucherRequired={activePolicy.voucherRequired}
                     voucherSigner={activePolicy.voucherSigner}
                     paused={activePolicy.paused}
                     connectedWallet={walletAddress}
                     busy={busy}
-                    onSaveGasCap={handleSaveGasCap}
-                    onSaveRateLimit={handleSaveRateLimit}
+                    onSaveLimits={handleSaveLimits}
+                    onSetBudget={handleSetBudget}
+                    onNewPeriod={handleNewPeriod}
                     onSaveVoucherConfig={handleSaveVoucherConfig}
                     onTogglePaused={handleTogglePaused}
                   />

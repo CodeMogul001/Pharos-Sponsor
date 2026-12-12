@@ -5,14 +5,14 @@ import policyTestSolidity from '../../contracts/test/PharosSponsorPolicy.t.sol?r
 import {PHAROS_SPONSOR_POLICY_ABI} from '../contracts/pharosSponsorPolicy';
 
 const PAYMENT_CONTEXT_FIELDS = [
-  {index: '1', name: 'sender', type: 'address', purpose: 'User EOA or smart account initiating the type-0x53 call'},
-  {index: '2', name: 'target', type: 'address', purpose: 'Destination contract verified against allowedTargets'},
-  {index: '3', name: 'selector', type: 'bytes4', purpose: '4-byte function selector verified against allowedSelectors'},
-  {index: '4', name: 'gasLimit', type: 'uint256', purpose: 'Gas ceiling enforced against maxGasLimit'},
-  {index: '5', name: 'maxFeePerGas', type: 'uint256', purpose: 'Max fee per gas (wei) declared on the transaction'},
-  {index: '6', name: 'value', type: 'uint256', purpose: 'Native PHRS value (wei) attached to the call'},
-  {index: '7', name: 'nonce', type: 'uint256', purpose: 'Sender nonce used for voucher replay resistance'},
-  {index: '8', name: 'payerData', type: 'bytes', purpose: 'ABI-encoded (uint256 validUntil, bytes signature) voucher'},
+  {index: '1', name: 'chainId', type: 'uint256', purpose: 'Must match the chain'},
+  {index: '2', name: 'sender', type: 'address', purpose: 'Must equal msg.sender, so nobody can spend another quota'},
+  {index: '3', name: 'nonce', type: 'uint64', purpose: 'Bound into the voucher'},
+  {index: '4', name: 'gasLimit', type: 'uint64', purpose: 'Capped by maxGasLimit'},
+  {index: '5', name: 'maxFeePerGas', type: 'uint256', purpose: 'Capped; gasLimit × maxFeePerGas is reserved from the budget'},
+  {index: '6', name: 'effectivePriorityFeePerGas', type: 'uint256', purpose: 'Not used by this policy'},
+  {index: '7', name: 'calls', type: 'Call[]', purpose: 'Exactly one call: allowlisted target and selector, zero value'},
+  {index: '8', name: 'payerData', type: 'bytes', purpose: 'abi.encode(uint64 validThroughPeriod, bytes signature) when vouchers are on'},
 ];
 
 export const ContractSourcePanel: React.FC = () => {
@@ -41,9 +41,8 @@ export const ContractSourcePanel: React.FC = () => {
             8-Field PaymentContext Layout & Deployment
           </h2>
           <p className="mt-0.5 text-xs text-[var(--ui-text-muted)]">
-            Standardized for Pharos Atlantic Testnet (Chain ID <span className="font-mono">688689</span> · RPC{' '}
-            <span className="font-mono">https://atlantic.dplabs-internal.com</span>). Adjust struct order in{' '}
-            <span className="font-mono">PharosSponsorPolicy.sol</span> if your executor expects custom fields.
+            Selector <span className="font-mono">0x1e0cf379</span> · Pharos Atlantic Testnet (Chain ID <span className="font-mono">688689</span> · RPC{' '}
+            <span className="font-mono">https://atlantic.dplabs-internal.com</span>).
           </p>
         </div>
 
@@ -72,13 +71,12 @@ export const ContractSourcePanel: React.FC = () => {
 
         <div className="border-t border-[var(--ui-border-subtle)] bg-[#030819] px-6 py-4 text-[#EAF1FA]">
           <p className="text-xs font-medium text-[#6EE2FE]">
-            Deploy via Foundry to Pharos Atlantic Testnet
+            Deploy to Pharos Atlantic Testnet
           </p>
           <pre className="mt-2 overflow-x-auto font-mono text-xs leading-relaxed text-[#CBD8EB]">
-{`forge create contracts/PharosSponsorPolicy.sol:PharosSponsorPolicy \\
-  --rpc-url https://atlantic.dplabs-internal.com \\
-  --private-key $DEPLOYER_PRIVATE_KEY \\
-  --constructor-args $OWNER_ADDRESS 350000 5 3600 false $VOUCHER_SIGNER`}
+{`cp .env.example .env          # add testnet keys
+npm run deploy -- --broadcast
+npm run verify -- --broadcast`}
           </pre>
         </div>
       </section>

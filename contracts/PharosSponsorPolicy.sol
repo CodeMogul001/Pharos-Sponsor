@@ -1,59 +1,55 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import {ISponsor, ISponsorRegistry} from "./interfaces/ISponsor.sol";
+
 /**
  * @title PharosSponsorPolicy
- * @notice Reusable gas sponsorship policy contract for Pharos Atlantic Testnet (Chain ID: 688689)
- *         type-0x53 sponsored transactions.
+ * @notice Reusable sponsor policy for Pharos Atlantic type-0x53 sponsored transactions.
  *
- * @dev Implements `willPay(PaymentContext calldata ctx)` returning `true` when the sponsor should
- *      cover gas for a transaction, or `false` (with a structured rejection event) when a policy
- *      rule is violated.
+ * A transaction is sponsored only if all of these hold:
+ *   - the caller is the sender named in the context, on this chain, and the policy is not paused
+ *   - exactly one call, zero value, to an allowlisted (target, selector)
+ *   - gasLimit and maxFeePerGas within their caps
+ *   - optional voucher signed by `voucherSigner`, bound to this exact transaction
+ *   - the sender's call count and wei budget for the current period are not exhausted
  *
- *      Rule set:
- *      1. Target contract & 4-byte function selector allowlist
- *      2. Per-call gas limit cap (`maxGasLimit`)
- *      3. Per-sender fixed-window rate limit (`rateLimitMaxCalls` per `rateLimitWindowSeconds`)
- *      4. Optional off-chain ECDSA voucher verification via `ctx.payerData`
- *      5. Optional `sponsorExecutor` guard so external callers cannot grief a user's rate-limit quota
- *
- *      Boundary Testing Guide (Foundry / Hardhat / UI Simulator):
- *      - Allowed vs Disallowed Calls:
- *        Call `willPay` with an allowlisted (target, selector) -> returns true & emits SponsorshipApproved.
- *        Flip selector by 1 byte or use an unapproved target -> returns false & emits SponsorshipRejected (code 2 or 3).
- *      - Gas Cap Boundary:
- *        Set `maxGasLimit = 300_000`. Test `ctx.gasLimit = 300_000` (passes) vs `300_001` (rejected, code 4).
- *      - Rate Limit Boundary:
- *        Set `rateLimitMaxCalls = 3`, `rateLimitWindowSeconds = 3600`.
- *        Calls 1..3 within the window pass (`windowCount` 1, 2, 3); call 4 is rejected (code 5).
- *        Advance `vm.warp(block.timestamp + 3600)` -> next call resets window and passes (`windowCount = 1`).
- *      - Voucher Boundary:
- *        Enable `voucherRequired = true` with `voucherSigner`.
- *        Test empty `payerData` (rejected, code 6), expired `validUntil < block.timestamp` (rejected, code 7),
- *        wrong signer or mutated `ctx.gasLimit`/`ctx.nonce` (rejected, code 8), valid voucher (passes).
+ * Atlantic rules this contract follows:
+ *   - `willPay` reads no block clock and makes no contract calls (only the ecrecover precompile).
+ *     Periods therefore advance when the owner calls `newPeriod()`.
+ *   - `willPay` writes only slots belonging to the sender, so different senders stay parallel.
+ *   - A refusal returns `false`. On a native 0x53 transaction the chain drops the events of a
+ *     refused frame; use `previewWillPay` to read the reason.
  */
-contract PharosSponsorPolicy {
-    // =========================================================================
-    // Types & Constants
-    // =========================================================================
+contract PharosSponsorPolicy is ISponsor {
+    // ---------------------------------------------------------------- reason codes
+    uint8 public constant OK = 0;
+    uint8 public constant PAUSED = 1;
+    uint8 public constant TARGET_NOT_ALLOWED = 2;
+    uint8 public constant SELECTOR_NOT_ALLOWED = 3;
+    uint8 public constant GAS_LIMIT_EXCEEDED = 4;
+    uint8 public constant CALL_QUOTA_EXCEEDED = 5;
+    uint8 public constant VOUCHER_MALFORMED = 6;
+    uint8 public constant VOUCHER_EXPIRED = 7;
+    uint8 public constant VOUCHER_BAD_SIGNER = 8;
+    uint8 public constant VOUCHER_USED = 9;
+    uint8 public constant SENDER_MISMATCH = 10;
+    uint8 public constant WRONG_CHAIN = 11;
+    uint8 public constant NOT_SINGLE_CALL = 12;
+    uint8 public constant NONZERO_VALUE = 13;
+    uint8 public constant FEE_TOO_HIGH = 14;
+    uint8 public constant BUDGET_EXCEEDED = 15;
 
-    /// @notice Standard 8-field PaymentContext for Pharos type-0x53 sponsored transactions.
-    /// @dev ADJUSTABLE FIELD LAYOUT: If the Pharos node / entry contract you integrate with orders
-    ///      or types these 8 fields differently, update this struct and `voucherDigest()` to match.
-    struct PaymentContext {
-        address sender;       // 1. Account initiating the sponsored call
-        address target;       // 2. Destination contract address
-        bytes4 selector;      // 3. 4-byte function selector (bytes4(calldata[:4]))
-        uint256 gasLimit;     // 4. Gas limit requested by the transaction
-        uint256 maxFeePerGas; // 5. Maximum gas price (wei) declared on the type-0x53 tx
-        uint256 value;        // 6. Native PHRS value (wei) sent with the call
-        uint256 nonce;        // 7. Sender nonce for replay protection
-        bytes payerData;      // 8. Sponsor payload: ABI-encoded (uint256 validUntil, bytes signature)
+    // ---------------------------------------------------------------- types
+    struct Usage {
+        uint64 period;
+        uint64 calls;
+        uint128 spentWei;
     }
 
-    struct RateWindow {
-        uint64 windowStart;
-        uint64 count;
+    struct Budget {
+        bool custom;
+        uint128 amountWei;
     }
 
     struct TargetAllowlistEntry {
@@ -62,461 +58,315 @@ contract PharosSponsorPolicy {
         bytes4[] selectors;
     }
 
-    /// @notice Rejection reason codes emitted in `SponsorshipRejected`
-    uint8 public constant REASON_PAUSED = 1;
-    uint8 public constant REASON_TARGET_NOT_ALLOWED = 2;
-    uint8 public constant REASON_SELECTOR_NOT_ALLOWED = 3;
-    uint8 public constant REASON_GAS_LIMIT_EXCEEDED = 4;
-    uint8 public constant REASON_RATE_LIMIT_EXCEEDED = 5;
-    uint8 public constant REASON_VOUCHER_MISSING_OR_MALFORMED = 6;
-    uint8 public constant REASON_VOUCHER_EXPIRED = 7;
-    uint8 public constant REASON_VOUCHER_INVALID_SIGNER = 8;
-    uint8 public constant REASON_VOUCHER_ALREADY_USED = 9;
-    uint8 public constant REASON_UNAUTHORIZED_EXECUTOR = 10;
-
-    // =========================================================================
-    // Storage
-    // =========================================================================
+    // ---------------------------------------------------------------- storage
+    ISponsorRegistry public immutable registry;
 
     address public owner;
     address public pendingOwner;
     bool public paused;
 
-    /// @notice Optional address of the Pharos type-0x53 fee-payer / executor.
-    /// @dev When set to `address(0)`, any caller may invoke `willPay` (useful on testnets / local sims).
-    ///      In production, set this to the Pharos protocol sponsor executor to prevent quota griefing.
-    address public sponsorExecutor;
+    uint64 public maxGasLimit;
+    uint128 public maxFeePerGasCap;
+    /// @notice Sponsored calls per sender per period. 0 means no count limit.
+    uint64 public maxCallsPerPeriod;
+    /// @notice Wei of upfront reservation (gasLimit * maxFeePerGas) per sender per period.
+    ///         0 means only senders given their own budget are sponsored.
+    uint128 public defaultBudgetWei;
+    uint64 public currentPeriod = 1;
 
-    /// @notice Rule 1: Allowlist for target contracts and (target, selector) pairs
-    mapping(address => bool) public allowedTargets;
-    mapping(address => mapping(bytes4 => bool)) public allowedSelectors;
-    address[] private _trackedTargets;
-    mapping(address => bool) private _isTrackedTarget;
-    mapping(address => bytes4[]) private _trackedSelectors;
-    mapping(address => mapping(bytes4 => bool)) private _isTrackedSelector;
-
-    /// @notice Rule 2: Per-call gas limit cap
-    uint256 public maxGasLimit;
-
-    /// @notice Rule 3: Simple per-sender fixed-window rate limit
-    uint256 public rateLimitMaxCalls;
-    uint256 public rateLimitWindowSeconds;
-    mapping(address => RateWindow) public senderUsage;
-
-    /// @notice Rule 4: Optional signature / voucher verification via `ctx.payerData`
     bool public voucherRequired;
     address public voucherSigner;
-    mapping(bytes32 => bool) public usedVouchers;
 
-    // =========================================================================
-    // Events
-    // =========================================================================
+    mapping(address => bool) public allowedTargets;
+    mapping(address => mapping(bytes4 => bool)) public allowedSelectors;
+    address[] private _targets;
+    mapping(address => bool) private _isTracked;
+    mapping(address => bytes4[]) private _selectors;
+    mapping(address => mapping(bytes4 => bool)) private _isTrackedSelector;
 
+    mapping(address => Budget) public budgets;
+    mapping(address => Usage) public usage;
+    mapping(address => mapping(bytes32 => bool)) public usedVouchers;
+
+    // ---------------------------------------------------------------- events
     event SponsorshipApproved(
         address indexed sender,
         address indexed target,
         bytes4 indexed selector,
         uint256 gasLimit,
-        uint256 windowCount
+        uint256 reservedWei,
+        uint256 remainingWei
     );
-
     event SponsorshipRejected(
         address indexed sender,
         address indexed target,
         bytes4 indexed selector,
         uint256 gasLimit,
-        uint8 reasonCode,
-        string reason
+        uint8 reasonCode
     );
-
     event TargetAllowlistUpdated(address indexed target, bool allowed);
     event SelectorAllowlistUpdated(address indexed target, bytes4 indexed selector, bool allowed);
-    event GasCapUpdated(uint256 previousMaxGasLimit, uint256 newMaxGasLimit);
-    event RateLimitUpdated(uint256 maxCalls, uint256 windowSeconds);
+    event LimitsUpdated(uint64 maxGasLimit, uint128 maxFeePerGasCap, uint64 maxCallsPerPeriod, uint128 defaultBudgetWei);
+    event BudgetSet(address indexed account, uint128 amountWei);
+    event PeriodStarted(uint64 period);
     event VoucherConfigUpdated(bool required, address indexed signer);
-    event SponsorExecutorUpdated(address indexed executor);
     event PausedStateChanged(bool paused);
     event OwnershipTransferStarted(address indexed currentOwner, address indexed pendingOwner);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
-    // =========================================================================
-    // Errors & Modifiers
-    // =========================================================================
-
     error NotOwner();
     error ZeroAddress();
-    error InvalidRateWindow();
+    error TransferFailed();
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
         _;
     }
 
-    // =========================================================================
-    // Constructor
-    // =========================================================================
-
-    /**
-     * @param initialOwner Admin address controlling policy configuration
-     * @param initialMaxGasLimit Initial per-call gas limit cap (e.g. 500_000)
-     * @param initialRateLimitMaxCalls Max sponsored calls per sender per window (0 disables rate limit)
-     * @param initialRateLimitWindowSeconds Window duration in seconds (e.g. 3600 for 1 hour)
-     * @param initialVoucherRequired Whether `ctx.payerData` must carry a valid voucher signature
-     * @param initialVoucherSigner Off-chain signer address for vouchers (can be address(0) if optional)
-     */
     constructor(
-        address initialOwner,
-        uint256 initialMaxGasLimit,
-        uint256 initialRateLimitMaxCalls,
-        uint256 initialRateLimitWindowSeconds,
-        bool initialVoucherRequired,
-        address initialVoucherSigner
+        address registry_,
+        address owner_,
+        uint64 maxGasLimit_,
+        uint128 maxFeePerGasCap_,
+        uint64 maxCallsPerPeriod_,
+        uint128 defaultBudgetWei_
     ) {
-        if (initialOwner == address(0)) revert ZeroAddress();
-        if (initialRateLimitMaxCalls > 0 && initialRateLimitWindowSeconds == 0) {
-            revert InvalidRateWindow();
-        }
-
-        owner = initialOwner;
-        maxGasLimit = initialMaxGasLimit;
-        rateLimitMaxCalls = initialRateLimitMaxCalls;
-        rateLimitWindowSeconds = initialRateLimitWindowSeconds;
-        voucherRequired = initialVoucherRequired;
-        voucherSigner = initialVoucherSigner;
-
-        emit OwnershipTransferred(address(0), initialOwner);
-        emit GasCapUpdated(0, initialMaxGasLimit);
-        emit RateLimitUpdated(initialRateLimitMaxCalls, initialRateLimitWindowSeconds);
-        emit VoucherConfigUpdated(initialVoucherRequired, initialVoucherSigner);
+        if (registry_ == address(0) || owner_ == address(0)) revert ZeroAddress();
+        registry = ISponsorRegistry(registry_);
+        owner = owner_;
+        emit OwnershipTransferred(address(0), owner_);
+        _setLimits(maxGasLimit_, maxFeePerGasCap_, maxCallsPerPeriod_, defaultBudgetWei_);
     }
 
-    // =========================================================================
-    // Core Sponsorship Entrypoint (Type-0x53)
-    // =========================================================================
+    // ---------------------------------------------------------------- sponsorship
 
-    /**
-     * @notice Evaluates whether the sponsor will pay gas for a type-0x53 transaction.
-     * @dev Returns `false` instead of reverting on policy violations so callers receive a clean
-     *      boolean decision and an on-chain `SponsorshipRejected` event.
-     */
+    /// @inheritdoc ISponsor
     function willPay(PaymentContext calldata ctx) external returns (bool) {
-        if (sponsorExecutor != address(0) && msg.sender != sponsorExecutor) {
-            emit SponsorshipRejected(
-                ctx.sender,
-                ctx.target,
-                ctx.selector,
-                ctx.gasLimit,
-                REASON_UNAUTHORIZED_EXECUTOR,
-                "Unauthorized sponsor executor"
-            );
+        (address target, bytes4 selector) = _head(ctx);
+
+        // The node calls as the sender. Anyone else could only be spending another user's quota.
+        uint8 code = msg.sender == ctx.sender ? _evaluate(ctx) : SENDER_MISMATCH;
+        if (code != OK) {
+            emit SponsorshipRejected(ctx.sender, target, selector, ctx.gasLimit, code);
             return false;
         }
 
-        (bool ok, uint8 reasonCode, string memory reason, bytes32 voucherHash, bool hasVoucher) =
-            _evaluatePolicy(ctx);
-
-        if (!ok) {
-            emit SponsorshipRejected(
-                ctx.sender,
-                ctx.target,
-                ctx.selector,
-                ctx.gasLimit,
-                reasonCode,
-                reason
-            );
-            return false;
-        }
-
-        // Consume voucher once approved (if one was provided & verified)
-        if (hasVoucher) {
-            usedVouchers[voucherHash] = true;
-        }
-
-        // Update fixed-window rate limit counter on approval
-        uint256 newCount = _recordApprovedCall(ctx.sender);
+        uint128 reserve = uint128(uint256(ctx.gasLimit) * ctx.maxFeePerGas);
+        (uint64 calls, uint128 spent) = _currentUsage(msg.sender);
+        usage[msg.sender] = Usage(currentPeriod, calls + 1, spent + reserve);
+        if (voucherRequired) usedVouchers[msg.sender][_digestOf(ctx, _voucherPeriod(ctx.payerData))] = true;
 
         emit SponsorshipApproved(
-            ctx.sender,
-            ctx.target,
-            ctx.selector,
-            ctx.gasLimit,
-            newCount
+            msg.sender, target, selector, ctx.gasLimit, reserve, budgetOf(msg.sender) - spent - reserve
         );
         return true;
     }
 
-    /**
-     * @notice Pure view dry-run of `willPay` without mutating rate-limit or voucher state.
-     * @dev Ideal for pre-flight UI simulation and `eth_call` checks.
-     */
-    function previewWillPay(PaymentContext calldata ctx)
-        external
-        view
-        returns (bool approved, uint8 reasonCode, string memory reason)
-    {
-        (bool ok, uint8 code, string memory msgStr, , ) = _evaluatePolicy(ctx);
-        return (ok, code, msgStr);
+    /// @notice The decision `willPay` would make if `ctx.sender` sent `ctx` now. Writes nothing.
+    function previewWillPay(PaymentContext calldata ctx) external view returns (bool approved, uint8 reasonCode) {
+        reasonCode = _evaluate(ctx);
+        approved = reasonCode == OK;
     }
 
-    // =========================================================================
-    // Internal Policy Evaluation
-    // =========================================================================
-
-    function _evaluatePolicy(PaymentContext calldata ctx)
-        internal
-        view
-        returns (
-            bool ok,
-            uint8 reasonCode,
-            string memory reason,
-            bytes32 voucherHash,
-            bool hasVoucher
-        )
-    {
-        if (paused) {
-            return (false, REASON_PAUSED, "Sponsorship policy is paused", bytes32(0), false);
-        }
-
-        // 1. Target contract & selector allowlist
-        if (!allowedTargets[ctx.target]) {
-            return (false, REASON_TARGET_NOT_ALLOWED, "Target contract not allowlisted", bytes32(0), false);
-        }
-        if (!allowedSelectors[ctx.target][ctx.selector]) {
-            return (false, REASON_SELECTOR_NOT_ALLOWED, "Function selector not allowlisted", bytes32(0), false);
-        }
-
-        // 2. Per-call gas limit cap
-        if (ctx.gasLimit == 0 || ctx.gasLimit > maxGasLimit) {
-            return (false, REASON_GAS_LIMIT_EXCEEDED, "Gas limit exceeds policy cap", bytes32(0), false);
-        }
-
-        // 3. Per-sender fixed-window rate limit
-        if (rateLimitMaxCalls > 0 && rateLimitWindowSeconds > 0) {
-            RateWindow memory usage = senderUsage[ctx.sender];
-            bool windowActive =
-                usage.windowStart != 0 &&
-                block.timestamp < uint256(usage.windowStart) + rateLimitWindowSeconds;
-
-            if (windowActive && uint256(usage.count) >= rateLimitMaxCalls) {
-                return (false, REASON_RATE_LIMIT_EXCEEDED, "Sender rate limit exceeded", bytes32(0), false);
-            }
-        }
-
-        // 4. Optional ECDSA voucher check using `ctx.payerData`
-        bool shouldCheckVoucher = voucherRequired || (ctx.payerData.length > 0 && voucherSigner != address(0));
-        if (shouldCheckVoucher) {
-            (bool vOk, uint8 vCode, string memory vReason, bytes32 vDigest) = _verifyVoucher(ctx);
-            if (!vOk) {
-                return (false, vCode, vReason, bytes32(0), false);
-            }
-            return (true, 0, "Approved", vDigest, true);
-        }
-
-        return (true, 0, "Approved", bytes32(0), false);
+    function _head(PaymentContext calldata ctx) private pure returns (address target, bytes4 selector) {
+        if (ctx.calls.length == 0) return (address(0), bytes4(0));
+        Call calldata c = ctx.calls[0];
+        target = c.to;
+        if (c.data.length >= 4) selector = bytes4(c.data[:4]);
     }
 
-    function _recordApprovedCall(address sender) internal returns (uint256) {
-        if (rateLimitMaxCalls == 0 || rateLimitWindowSeconds == 0) {
-            return 0;
+    function _evaluate(PaymentContext calldata ctx) private view returns (uint8) {
+        if (paused) return PAUSED;
+        if (ctx.chainId != block.chainid) return WRONG_CHAIN;
+        if (ctx.calls.length != 1) return NOT_SINGLE_CALL;
+
+        Call calldata c = ctx.calls[0];
+        if (!allowedTargets[c.to]) return TARGET_NOT_ALLOWED;
+        if (c.data.length < 4 || !allowedSelectors[c.to][bytes4(c.data[:4])]) return SELECTOR_NOT_ALLOWED;
+        if (c.value != 0) return NONZERO_VALUE;
+        if (ctx.gasLimit == 0 || ctx.gasLimit > maxGasLimit) return GAS_LIMIT_EXCEEDED;
+        if (ctx.maxFeePerGas > maxFeePerGasCap) return FEE_TOO_HIGH;
+
+        if (voucherRequired) {
+            uint8 code = _checkVoucher(ctx);
+            if (code != OK) return code;
         }
 
-        RateWindow storage usage = senderUsage[sender];
-        if (
-            usage.windowStart == 0 ||
-            block.timestamp >= uint256(usage.windowStart) + rateLimitWindowSeconds
-        ) {
-            usage.windowStart = uint64(block.timestamp);
-            usage.count = 1;
-            return 1;
-        }
+        (uint64 calls, uint128 spent) = _currentUsage(ctx.sender);
+        if (maxCallsPerPeriod != 0 && calls >= maxCallsPerPeriod) return CALL_QUOTA_EXCEEDED;
 
-        usage.count += 1;
-        return uint256(usage.count);
+        // Cannot overflow: gasLimit is 64 bits and maxFeePerGas is at most 128 bits here.
+        uint256 reserve = uint256(ctx.gasLimit) * ctx.maxFeePerGas;
+        uint256 budget = budgetOf(ctx.sender);
+        if (budget == 0 || spent + reserve > budget) return BUDGET_EXCEEDED;
+
+        return OK;
     }
 
-    /**
-     * @notice Computes the canonical voucher digest signed by `voucherSigner`.
-     * @dev Bound to chainId, policy contract address, sender, target, selector, gasLimit, nonce, and validUntil.
-     */
-    function voucherDigest(
-        address sender,
-        address target,
-        bytes4 selector,
-        uint256 gasLimit,
-        uint256 nonce,
-        uint256 validUntil
-    ) public view returns (bytes32) {
+    function _currentUsage(address sender) private view returns (uint64 calls, uint128 spent) {
+        Usage storage u = usage[sender];
+        if (u.period == currentPeriod) return (u.calls, u.spentWei);
+    }
+
+    // ---------------------------------------------------------------- vouchers
+
+    /// @notice Digest the voucher signer signs (as an EIP-191 message) for one exact transaction.
+    function voucherDigest(PaymentContext calldata ctx, uint64 validThroughPeriod) external view returns (bytes32) {
+        return _digestOf(ctx, validThroughPeriod);
+    }
+
+    function _digestOf(PaymentContext calldata ctx, uint64 validThroughPeriod) private view returns (bytes32) {
+        Call calldata c = ctx.calls[0];
         return keccak256(
             abi.encode(
                 block.chainid,
                 address(this),
-                sender,
-                target,
-                selector,
-                gasLimit,
-                nonce,
-                validUntil
+                ctx.sender,
+                ctx.nonce,
+                ctx.gasLimit,
+                ctx.maxFeePerGas,
+                c.to,
+                keccak256(c.data),
+                validThroughPeriod
             )
         );
     }
 
-    function _verifyVoucher(PaymentContext calldata ctx)
-        internal
-        view
-        returns (bool ok, uint8 reasonCode, string memory reason, bytes32 digest)
-    {
-        // Expected ABI-encoded layout for `payerData`: abi.encode(uint256 validUntil, bytes signature)
-        // Minimum encoded size: 32 (validUntil) + 32 (offset) + 32 (sigLength) + 65 (sig bytes) = 161 bytes.
-        if (voucherSigner == address(0) || ctx.payerData.length < 161) {
-            return (false, REASON_VOUCHER_MISSING_OR_MALFORMED, "Missing or malformed payerData voucher", bytes32(0));
-        }
-
-        bytes calldata data = ctx.payerData;
-        uint256 validUntil;
-        uint256 sigOffset;
-        assembly {
-            validUntil := calldataload(data.offset)
-            sigOffset := calldataload(add(data.offset, 32))
-        }
-
-        if (sigOffset != 64 || data.length < sigOffset + 32) {
-            return (false, REASON_VOUCHER_MISSING_OR_MALFORMED, "Malformed voucher offset", bytes32(0));
-        }
-
-        uint256 sigLen;
-        assembly {
-            sigLen := calldataload(add(data.offset, sigOffset))
-        }
-
-        if (sigLen != 65 || data.length < sigOffset + 32 + 65) {
-            return (false, REASON_VOUCHER_MISSING_OR_MALFORMED, "Voucher signature must be 65 bytes", bytes32(0));
-        }
-
-        if (block.timestamp > validUntil) {
-            return (false, REASON_VOUCHER_EXPIRED, "Voucher expired", bytes32(0));
-        }
-
-        digest = voucherDigest(
-            ctx.sender,
-            ctx.target,
-            ctx.selector,
-            ctx.gasLimit,
-            ctx.nonce,
-            validUntil
-        );
-
-        if (usedVouchers[digest]) {
-            return (false, REASON_VOUCHER_ALREADY_USED, "Voucher already redeemed", bytes32(0));
-        }
-
-        bytes32 r;
-        bytes32 s;
-        uint8 v;
-        uint256 sigDataStart = sigOffset + 32;
-        assembly {
-            r := calldataload(add(data.offset, sigDataStart))
-            s := calldataload(add(data.offset, add(sigDataStart, 32)))
-            v := byte(0, calldataload(add(data.offset, add(sigDataStart, 64))))
-        }
-
-        if (v < 27) {
-            v += 27;
-        }
-        if (v != 27 && v != 28) {
-            return (false, REASON_VOUCHER_INVALID_SIGNER, "Invalid signature v value", bytes32(0));
-        }
-        // Reject malleable signatures (EIP-2)
-        if (uint256(s) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0) {
-            return (false, REASON_VOUCHER_INVALID_SIGNER, "Malleable signature s value", bytes32(0));
-        }
-
-        bytes32 ethSignedHash = keccak256(
-            abi.encodePacked("\x19Ethereum Signed Message:\n32", digest)
-        );
-        address recovered = ecrecover(ethSignedHash, v, r, s);
-        if (recovered == address(0) || recovered != voucherSigner) {
-            return (false, REASON_VOUCHER_INVALID_SIGNER, "Voucher signer mismatch", bytes32(0));
-        }
-
-        return (true, 0, "Valid voucher", digest);
+    /// @dev payerData = abi.encode(uint64 validThroughPeriod, bytes signature65): 192 bytes.
+    function _voucherPeriod(bytes calldata data) private pure returns (uint64) {
+        return uint64(uint256(bytes32(data[0:32])));
     }
 
-    // =========================================================================
-    // Admin Configuration
-    // =========================================================================
+    /// @dev Never reverts on bad input, so a malformed voucher is a clean refusal.
+    function _checkVoucher(PaymentContext calldata ctx) private view returns (uint8) {
+        bytes calldata d = ctx.payerData;
+        if (
+            d.length != 192 || uint256(bytes32(d[0:32])) > type(uint64).max || uint256(bytes32(d[32:64])) != 64
+                || uint256(bytes32(d[64:96])) != 65
+        ) return VOUCHER_MALFORMED;
 
-    function setAllowedTarget(address target, bool allowed) external onlyOwner {
-        if (target == address(0)) revert ZeroAddress();
-        allowedTargets[target] = allowed;
-        if (!_isTrackedTarget[target]) {
-            _isTrackedTarget[target] = true;
-            _trackedTargets.push(target);
+        uint64 validThrough = _voucherPeriod(d);
+        if (currentPeriod > validThrough) return VOUCHER_EXPIRED;
+
+        bytes32 digest = _digestOf(ctx, validThrough);
+        if (usedVouchers[ctx.sender][digest]) return VOUCHER_USED;
+
+        bytes32 r = bytes32(d[96:128]);
+        bytes32 s = bytes32(d[128:160]);
+        uint8 v = uint8(d[160]);
+        // Reject malleable signatures (EIP-2).
+        if (uint256(s) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0) {
+            return VOUCHER_BAD_SIGNER;
         }
+        address recovered =
+            ecrecover(keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", digest)), v, r, s);
+        if (recovered == address(0) || recovered != voucherSigner) return VOUCHER_BAD_SIGNER;
+        return OK;
+    }
+
+    // ---------------------------------------------------------------- views
+
+    function budgetOf(address account) public view returns (uint256) {
+        Budget storage b = budgets[account];
+        return b.custom ? b.amountWei : defaultBudgetWei;
+    }
+
+    function getSenderQuota(address sender)
+        external
+        view
+        returns (uint256 callsUsed, uint256 spentWei, uint256 remainingWei)
+    {
+        (uint64 calls, uint128 spent) = _currentUsage(sender);
+        uint256 budget = budgetOf(sender);
+        return (calls, spent, budget > spent ? budget - spent : 0);
+    }
+
+    function getAllowlist() external view returns (TargetAllowlistEntry[] memory entries) {
+        entries = new TargetAllowlistEntry[](_targets.length);
+        for (uint256 i = 0; i < _targets.length; i++) {
+            address t = _targets[i];
+            bytes4[] storage all = _selectors[t];
+            bytes4[] memory active = new bytes4[](all.length);
+            uint256 n;
+            for (uint256 j = 0; j < all.length; j++) {
+                if (allowedSelectors[t][all[j]]) active[n++] = all[j];
+            }
+            assembly {
+                mstore(active, n)
+            }
+            entries[i] = TargetAllowlistEntry(t, allowedTargets[t], active);
+        }
+    }
+
+    // ---------------------------------------------------------------- admin
+
+    function setAllowedTarget(address target, bool allowed) public onlyOwner {
+        if (target == address(0)) revert ZeroAddress();
+        _track(target);
+        allowedTargets[target] = allowed;
         emit TargetAllowlistUpdated(target, allowed);
     }
 
-    function setAllowedSelector(address target, bytes4 selector, bool allowed) external onlyOwner {
+    function setAllowedSelector(address target, bytes4 selector, bool allowed) public onlyOwner {
         if (target == address(0)) revert ZeroAddress();
-        if (!_isTrackedTarget[target]) {
-            _isTrackedTarget[target] = true;
-            _trackedTargets.push(target);
-        }
+        _track(target);
         if (!_isTrackedSelector[target][selector]) {
             _isTrackedSelector[target][selector] = true;
-            _trackedSelectors[target].push(selector);
+            _selectors[target].push(selector);
         }
         allowedSelectors[target][selector] = allowed;
         emit SelectorAllowlistUpdated(target, selector, allowed);
     }
 
-    /// @notice Convenience helper to enable a target and multiple selectors in one transaction.
     function allowTargetWithSelectors(address target, bytes4[] calldata selectors) external onlyOwner {
-        if (target == address(0)) revert ZeroAddress();
-        allowedTargets[target] = true;
-        if (!_isTrackedTarget[target]) {
-            _isTrackedTarget[target] = true;
-            _trackedTargets.push(target);
-        }
-        emit TargetAllowlistUpdated(target, true);
-
+        setAllowedTarget(target, true);
         for (uint256 i = 0; i < selectors.length; i++) {
-            bytes4 sel = selectors[i];
-            if (!_isTrackedSelector[target][sel]) {
-                _isTrackedSelector[target][sel] = true;
-                _trackedSelectors[target].push(sel);
-            }
-            allowedSelectors[target][sel] = true;
-            emit SelectorAllowlistUpdated(target, sel, true);
+            setAllowedSelector(target, selectors[i], true);
         }
     }
 
-    function setMaxGasLimit(uint256 newMaxGasLimit) external onlyOwner {
-        uint256 prev = maxGasLimit;
-        maxGasLimit = newMaxGasLimit;
-        emit GasCapUpdated(prev, newMaxGasLimit);
+    function _track(address target) private {
+        if (!_isTracked[target]) {
+            _isTracked[target] = true;
+            _targets.push(target);
+        }
     }
 
-    function setRateLimit(uint256 maxCalls, uint256 windowSeconds) external onlyOwner {
-        if (maxCalls > 0 && windowSeconds == 0) revert InvalidRateWindow();
-        rateLimitMaxCalls = maxCalls;
-        rateLimitWindowSeconds = windowSeconds;
-        emit RateLimitUpdated(maxCalls, windowSeconds);
+    function setLimits(uint64 gasCap, uint128 feeCap, uint64 callsPerPeriod, uint128 budgetWei) external onlyOwner {
+        _setLimits(gasCap, feeCap, callsPerPeriod, budgetWei);
+    }
+
+    function _setLimits(uint64 gasCap, uint128 feeCap, uint64 callsPerPeriod, uint128 budgetWei) private {
+        maxGasLimit = gasCap;
+        maxFeePerGasCap = feeCap;
+        maxCallsPerPeriod = callsPerPeriod;
+        defaultBudgetWei = budgetWei;
+        emit LimitsUpdated(gasCap, feeCap, callsPerPeriod, budgetWei);
+    }
+
+    /// @notice Gives one account its own budget. 0 blocks the account.
+    function setBudget(address account, uint128 amountWei) external onlyOwner {
+        if (account == address(0)) revert ZeroAddress();
+        budgets[account] = Budget(true, amountWei);
+        emit BudgetSet(account, amountWei);
+    }
+
+    /// @notice Resets every sender's call count and spend.
+    function newPeriod() external onlyOwner {
+        currentPeriod += 1;
+        emit PeriodStarted(currentPeriod);
     }
 
     function setVoucherConfig(bool required, address signer) external onlyOwner {
+        if (required && signer == address(0)) revert ZeroAddress();
         voucherRequired = required;
         voucherSigner = signer;
         emit VoucherConfigUpdated(required, signer);
     }
 
-    function setSponsorExecutor(address executor) external onlyOwner {
-        sponsorExecutor = executor;
-        emit SponsorExecutorUpdated(executor);
-    }
-
-    function setPaused(bool _paused) external onlyOwner {
-        paused = _paused;
-        emit PausedStateChanged(_paused);
+    function setPaused(bool paused_) external onlyOwner {
+        paused = paused_;
+        emit PausedStateChanged(paused_);
     }
 
     function transferOwnership(address newOwner) external onlyOwner {
@@ -527,64 +377,37 @@ contract PharosSponsorPolicy {
 
     function acceptOwnership() external {
         if (msg.sender != pendingOwner) revert NotOwner();
-        address prev = owner;
+        emit OwnershipTransferred(owner, pendingOwner);
         owner = pendingOwner;
         pendingOwner = address(0);
-        emit OwnershipTransferred(prev, owner);
     }
 
-    // =========================================================================
-    // View Helpers for UI & Diagnostics
-    // =========================================================================
+    // ---------------------------------------------------------------- vault (SponsorRegistry)
 
-    function getAllowlist() external view returns (TargetAllowlistEntry[] memory entries) {
-        uint256 len = _trackedTargets.length;
-        entries = new TargetAllowlistEntry[](len);
-        for (uint256 i = 0; i < len; i++) {
-            address t = _trackedTargets[i];
-            bytes4[] memory allSels = _trackedSelectors[t];
-            uint256 activeCount = 0;
-            for (uint256 j = 0; j < allSels.length; j++) {
-                if (allowedSelectors[t][allSels[j]]) {
-                    activeCount++;
-                }
-            }
-            bytes4[] memory activeSels = new bytes4[](activeCount);
-            uint256 idx = 0;
-            for (uint256 j = 0; j < allSels.length; j++) {
-                if (allowedSelectors[t][allSels[j]]) {
-                    activeSels[idx++] = allSels[j];
-                }
-            }
-            entries[i] = TargetAllowlistEntry({
-                target: t,
-                allowed: allowedTargets[t],
-                selectors: activeSels
-            });
-        }
+    /// @notice Set before locking funds. A new sponsor's cap is 0.
+    function setVaultMaxGasPrice(uint256 priceWei) external onlyOwner {
+        registry.setMaxGasPrice(priceWei);
     }
 
-    function getSenderQuota(address sender)
-        external
-        view
-        returns (
-            uint256 usedInWindow,
-            uint256 remainingInWindow,
-            uint256 windowResetAt
-        )
-    {
-        if (rateLimitMaxCalls == 0 || rateLimitWindowSeconds == 0) {
-            return (0, type(uint256).max, 0);
-        }
-        RateWindow memory usage = senderUsage[sender];
-        if (
-            usage.windowStart == 0 ||
-            block.timestamp >= uint256(usage.windowStart) + rateLimitWindowSeconds
-        ) {
-            return (0, rateLimitMaxCalls, block.timestamp + rateLimitWindowSeconds);
-        }
-        uint256 used = uint256(usage.count);
-        uint256 rem = used >= rateLimitMaxCalls ? 0 : rateLimitMaxCalls - used;
-        return (used, rem, uint256(usage.windowStart) + rateLimitWindowSeconds);
+    function fundAndLock() external payable onlyOwner {
+        registry.lockFor{value: msg.value}(address(this));
     }
+
+    function lockedBalance() external view returns (uint256) {
+        return registry.lockedBalanceOf(address(this));
+    }
+
+    /// @notice Starts a full exit. Sponsorship stops while it is pending.
+    function requestVaultExit() external onlyOwner {
+        registry.withdraw(registry.lockedBalanceOf(address(this)));
+    }
+
+    /// @notice Claims a matured exit and forwards everything held to the owner.
+    function claimVaultExit() external onlyOwner {
+        registry.claim();
+        (bool ok,) = owner.call{value: address(this).balance}("");
+        if (!ok) revert TransferFailed();
+    }
+
+    receive() external payable {}
 }
